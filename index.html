@@ -1,0 +1,1102 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>うずまるのうずしおリズム</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 0;
+      background-color: #004e89;
+      overflow: hidden;
+      touch-action: manipulation;
+      font-family: "Hiragino Maru Gothic ProN", "Yu Gothic", sans-serif;
+      user-select: none;
+    }
+    canvas {
+      display: block;
+    }
+  </style>
+</head>
+<body>
+
+<canvas id="gameCanvas"></canvas>
+
+<script>
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+
+  function resize() {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ゲーム状態管理
+  let score = 0;
+  let tideGauge = 0;         // サービスタイム用ゲージ（0〜100）
+  let isServiceTime = false; // 満潮・干潮サービスタイム中か
+  let serviceTimer = 0;
+  let tideName = '満潮';     // '満潮' と '干潮' を交互に切り替え
+
+  let flowDirection = 1;     // 1: 北流（左→右）, -1: 南流（右→左）
+  let flowTimer = 0;
+  const FLOW_CHANGE_INTERVAL = 900; // 約15秒ごとに北流・南流が入れ替わる
+
+  let notes = [];
+  let bullets = [];
+  let whirlpools = [];
+  let popups = [];           // 「大渦！」「北流！」などの文字演出
+  let frameCount = 0;
+
+  // 小潮 → 中潮 → 大潮。速い潮と遅い潮の速さの比（2.25）は維持する
+  const TIDE_LEVELS = [
+    { name: '小潮', pace: 'ゆったり', bar: 120, serviceBar: 96, fast: 4.5, slow: 2.0, travel: 120, color: '#90e0ef', score: 0 },
+    { name: '中潮', pace: 'ふつう', bar: 96, serviceBar: 80, fast: 5.4, slow: 2.4, travel: 104, color: '#ffd166', score: 800 },
+    { name: '大潮', pace: 'はやい', bar: 80, serviceBar: 64, fast: 6.3, slow: 2.8, travel: 90, color: '#ff8fa3', score: 2500 }
+  ];
+  let tideRank = 0;
+  let musicClock = 0;
+  let pairCount = 0;
+  let armedDouble = false;
+
+  // 見た目だけの演出（判定の数値は変えない）
+  let uzumaruHop = 0;
+  let uzumaruVel = 0;
+  const splashes = [];
+  const seaBubbles = [];
+  for (let i = 0; i < 14; i++) {
+    seaBubbles.push({
+      x: Math.random(),
+      y: 0.28 + Math.random() * 0.68,
+      r: 2 + Math.random() * 3.5,
+      v: 0.0004 + Math.random() * 0.0005
+    });
+  }
+
+  // レイアウト位置
+  const fastWaveY = () => canvas.height * 0.36; // 上の波：速い潮
+  const slowWaveY = () => canvas.height * 0.48; // 下の波：遅い潮
+  const targetX = () => canvas.width * 0.5;
+  const playerY = () => canvas.height * 0.84;
+
+  // 文字ポップアップを追加
+  function addPopup(text, x, y, color, size = 28) {
+    popups.push({ text, x, y, color, size, alpha: 1.0, vy: -1.5 });
+  }
+
+  // Web Audio API（外部の音声ファイルは使わない）
+  let audioCtx = null;
+  let masterGain = null;
+  let noiseBuf = null;
+
+  function unlockAudio() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (!audioCtx) {
+      audioCtx = new AC();
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = 0.8;
+      const comp = audioCtx.createDynamicsCompressor();
+      comp.threshold.value = -14;
+      comp.knee.value = 18;
+      comp.ratio.value = 4;
+      comp.attack.value = 0.003;
+      comp.release.value = 0.18;
+      masterGain.connect(comp);
+      comp.connect(audioCtx.destination);
+
+      const len = audioCtx.sampleRate;
+      noiseBuf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+      const data = noiseBuf.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    }
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+
+    // Safari / iOS は、ユーザー操作の中で一度音を出さないと以降が無音のままになる
+    const silent = audioCtx.createBuffer(1, 1, audioCtx.sampleRate);
+    const src = audioCtx.createBufferSource();
+    src.buffer = silent;
+    src.connect(audioCtx.destination);
+    src.start(0);
+  }
+
+  function envGain(peak, start, attack, dur) {
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(0.0001, start);
+    g.gain.exponentialRampToValueAtTime(peak, start + attack);
+    g.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+    g.connect(masterGain);
+    return g;
+  }
+
+  function blip(freq, start, dur, type, peak, slideTo) {
+    const osc = audioCtx.createOscillator();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, start);
+    if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, start + dur);
+    const g = envGain(peak, start, Math.min(0.02, dur * 0.3), dur);
+    osc.connect(g);
+    osc.start(start);
+    osc.stop(start + dur + 0.03);
+  }
+
+  function splash(start, dur, peak, freq, q) {
+    const src = audioCtx.createBufferSource();
+    src.buffer = noiseBuf;
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(freq, start);
+    filter.Q.value = q;
+    const g = envGain(peak, start, 0.008, dur);
+    src.connect(filter);
+    filter.connect(g);
+    src.start(start);
+    src.stop(start + dur + 0.02);
+    return filter;
+  }
+
+  function canPlay() {
+    return !!(audioCtx && masterGain && audioCtx.state !== 'closed');
+  }
+
+  function rhythmReady() {
+    return canPlay() && audioCtx.state === 'running';
+  }
+
+  // 玉の発射音（ポンッ）
+  function playShoot() {
+    if (!canPlay()) return;
+    const t = audioCtx.currentTime;
+    blip(760, t, 0.12, 'sine', 0.22, 250);
+    blip(1240, t, 0.05, 'sine', 0.07, 520);
+  }
+
+  // 小渦：チャプン（水音＋単音）
+  function playSmallWhirl() {
+    if (!canPlay()) return;
+    const t = audioCtx.currentTime;
+    splash(t, 0.13, 0.18, 1300, 0.8);
+    blip(494, t + 0.015, 0.18, 'sine', 0.11, 360);
+  }
+
+  // 中渦：シャララン（明るい和音）
+  function playMidWhirl() {
+    if (!canPlay()) return;
+    const t = audioCtx.currentTime;
+    [523, 659, 784].forEach((f, i) => {
+      blip(f, t + i * 0.07, 0.22, 'triangle', 0.12);
+    });
+    splash(t, 0.26, 0.05, 2400, 1.4);
+  }
+
+  // 大渦：ジャーン＋キラキラ＋渦巻く水音
+  function playBigWhirl() {
+    if (!canPlay()) return;
+    const t = audioCtx.currentTime;
+    [523, 659, 784, 1047].forEach((f) => {
+      blip(f, t, 0.5, 'triangle', 0.07);
+    });
+    [1568, 1976, 2349, 3136].forEach((f, i) => {
+      blip(f, t + 0.06 + i * 0.055, 0.16, 'sine', 0.045);
+    });
+    const filter = splash(t, 0.65, 0.09, 260, 3.5);
+    filter.frequency.exponentialRampToValueAtTime(1500, t + 0.5);
+  }
+
+  function playWhirlSound(rank) {
+    if (rank === '大渦！！') playBigWhirl();
+    else if (rank === '中渦！') playMidWhirl();
+    else playSmallWhirl();
+  }
+
+  // 北流・南流の切り替え（船の汽笛）
+  function playHorn() {
+    if (!rhythmReady()) return;
+    const t = audioCtx.currentTime;
+    [148, 198].forEach((f) => {
+      const osc = audioCtx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(f, t);
+      osc.frequency.exponentialRampToValueAtTime(f * 0.9, t + 0.7);
+      const g = audioCtx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(0.1, t + 0.08);
+      g.gain.setValueAtTime(0.1, t + 0.42);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.8);
+      osc.connect(g);
+      g.connect(masterGain);
+      osc.start(t);
+      osc.stop(t + 0.85);
+    });
+  }
+
+  // 満潮・干潮サービスタイム突入（短いファンファーレ）
+  function playFanfare() {
+    if (!rhythmReady()) return;
+    const t = audioCtx.currentTime;
+    const melody = [392, 523, 659, 784, 1047];
+    melody.forEach((f, i) => {
+      const dur = i === melody.length - 1 ? 0.36 : 0.15;
+      blip(f, t + i * 0.12, dur, 'triangle', 0.1);
+      blip(f * 2, t + i * 0.12, dur * 0.55, 'sine', 0.03);
+    });
+  }
+
+  // ノーツ出現を1小節にした4拍。小節の長さに合わせてテンポが変わる。音量は小さめ
+  function playRhythm(accent) {
+    if (!rhythmReady()) return;
+    const t = audioCtx.currentTime;
+    blip(accent ? 220 : 176, t, 0.04, 'sine', accent ? 0.045 : 0.026, accent ? 90 : 70);
+  }
+
+  // 速い潮と遅い潮が、同じ travel フレーム後に輪っかへ同時に着く
+  function spawnNotePair(level) {
+    const travelTime = level.travel;
+    const slowKind = pairCount % 3 === 2 ? 'fugu' : 'tai';
+    notes.push({
+      x: targetX() - (level.fast * travelTime * flowDirection),
+      y: fastWaveY(),
+      speed: level.fast * flowDirection,
+      type: 'fast',
+      kind: 'blue',
+      radius: 20,
+      hit: false,
+      surprised: false,
+      spin: 0,
+      puff: 1
+    });
+    notes.push({
+      x: targetX() - (level.slow * travelTime * flowDirection),
+      y: slowWaveY(),
+      speed: level.slow * flowDirection,
+      type: 'slow',
+      kind: slowKind,
+      radius: 20,
+      hit: false,
+      surprised: false,
+      spin: 0,
+      puff: 1
+    });
+  }
+
+  // 画面内の魚を、新しい潮の向きへくるくる流す。このあいだは判定しない
+  function sweepFishAway() {
+    for (let i = 0; i < notes.length; i++) {
+      const n = notes[i];
+      if (n.hit || n.surprised) continue;
+      n.surprised = true;
+      n.spin = 0;
+      n.shock = 48;
+      n.puff = n.kind === 'fugu' ? 1.45 : 1;
+      n.speed = (Math.abs(n.speed) + 2.4) * flowDirection;
+    }
+  }
+
+  function refreshTideRank() {
+    let next = 0;
+    if (score >= TIDE_LEVELS[2].score) next = 2;
+    else if (score >= TIDE_LEVELS[1].score) next = 1;
+    if (next === tideRank) return;
+    tideRank = next;
+    const level = TIDE_LEVELS[tideRank];
+    const popupSize = Math.max(16, Math.min(26, Math.floor(canvas.width / 17)));
+    addPopup(`${level.name}になった！流れが速くなるよ！`, canvas.width / 2, canvas.height * 0.55, level.color, popupSize);
+  }
+
+  // タップ・クリック時の処理
+  function shoot(e) {
+    if (e.cancelable) e.preventDefault();
+    unlockAudio();
+    playShoot();
+    uzumaruVel = -8;
+    bullets.push({
+      x: targetX(),
+      y: playerY() - 40,
+      radius: 16,
+      speed: 18
+    });
+  }
+
+  canvas.addEventListener('touchstart', shoot, { passive: false });
+  canvas.addEventListener('mousedown', shoot);
+
+  function paintText(text, x, y) {
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = 'rgba(3, 36, 64, 0.55)';
+    ctx.strokeText(text, x, y);
+    ctx.fillText(text, x, y);
+  }
+
+  function drawCloud(x, y, s) {
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+    ctx.beginPath();
+    ctx.arc(x, y, 16 * s, 0, Math.PI * 2);
+    ctx.arc(x + 18 * s, y + 3, 12 * s, 0, Math.PI * 2);
+    ctx.arc(x - 16 * s, y + 5, 11 * s, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawIsland(side, horizon) {
+    const w = canvas.width;
+    ctx.beginPath();
+    if (side < 0) {
+      ctx.moveTo(0, horizon + 16);
+      ctx.quadraticCurveTo(w * 0.06, horizon - 58, w * 0.2, horizon + 8);
+      ctx.lineTo(0, horizon + 16);
+    } else {
+      ctx.moveTo(w, horizon + 16);
+      ctx.quadraticCurveTo(w * 0.94, horizon - 52, w * 0.8, horizon + 8);
+      ctx.lineTo(w, horizon + 16);
+    }
+    ctx.fillStyle = '#3eaf55';
+    ctx.fill();
+    ctx.fillStyle = '#2d8a40';
+    ctx.beginPath();
+    if (side < 0) {
+      ctx.arc(w * 0.06, horizon - 18, 16, 0, Math.PI * 2);
+      ctx.arc(w * 0.11, horizon - 8, 12, 0, Math.PI * 2);
+    } else {
+      ctx.arc(w * 0.94, horizon - 16, 15, 0, Math.PI * 2);
+      ctx.arc(w * 0.89, horizon - 6, 11, 0, Math.PI * 2);
+    }
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.92)';
+    ctx.font = 'bold 12px sans-serif';
+    ctx.textAlign = side < 0 ? 'left' : 'right';
+    paintText(side < 0 ? '淡路島' : '鳴門', side < 0 ? 12 : w - 12, horizon - 28);
+  }
+
+  function drawTower(x, top, base, lit) {
+    const span = 18;
+    const night = lit && tideName === '干潮';
+    const parts = [
+      [x - span, top, 7, base - top],
+      [x + span - 7, top, 7, base - top],
+      [x - span, top, span * 2, 7],
+      [x - span, top + (base - top) * 0.46, span * 2, 5]
+    ];
+    ctx.fillStyle = lit ? (night ? '#f5fbff' : '#fffdf8') : '#f7f9fc';
+    parts.forEach((rect) => ctx.fillRect(rect[0], rect[1], rect[2], rect[3]));
+    ctx.strokeStyle = lit ? (night ? '#b9ecff' : '#ffd8a8') : '#d5dee8';
+    ctx.lineWidth = 1.5;
+    parts.forEach((rect) => ctx.strokeRect(rect[0], rect[1], rect[2], rect[3]));
+    if (lit) {
+      ctx.fillStyle = night ? '#e7f8ff' : '#fff0c4';
+      ctx.beginPath();
+      ctx.arc(x, top + 3, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawBridge(horizon) {
+    const w = canvas.width;
+    const left = w * 0.2;
+    const right = w * 0.8;
+    const top = horizon * 0.34;
+    const base = horizon + 4;
+    const deck = horizon - 2;
+    const lit = isServiceTime;
+    const night = isServiceTime && tideName === '干潮';
+
+    const cableHalo = night ? 'rgba(170, 225, 255, 0.85)' : (lit ? 'rgba(255, 214, 160, 0.8)' : 'rgba(176, 194, 210, 0.95)');
+    ctx.beginPath();
+    ctx.moveTo(left, top + 6);
+    ctx.quadraticCurveTo(w / 2, deck + 16, right, top + 6);
+    ctx.strokeStyle = cableHalo;
+    ctx.lineWidth = 5;
+    ctx.stroke();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    ctx.beginPath();
+    for (let x = left + 16; x < right - 8; x += 26) {
+      const t = (x - left) / (right - left);
+      const cableY = (top + 6) + Math.sin(t * Math.PI) * ((deck + 16) - (top + 6));
+      ctx.moveTo(x, cableY);
+      ctx.lineTo(x, deck);
+    }
+    ctx.strokeStyle = lit ? 'rgba(255, 255, 255, 0.9)' : 'rgba(236, 242, 247, 0.85)';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    drawTower(left, top, base, lit);
+    drawTower(right, top, base, lit);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(left - 10, deck, right - left + 20, 5);
+    ctx.strokeStyle = night ? '#b9ecff' : (lit ? '#ffd8a8' : '#d5dee8');
+    ctx.lineWidth = 1;
+    ctx.strokeRect(left - 10, deck, right - left + 20, 5);
+    if (lit) {
+      ctx.fillStyle = night ? '#e9f9ff' : '#fff3c9';
+      for (let x = left; x <= right; x += 28) {
+        ctx.beginPath();
+        ctx.arc(x, deck + 2, 2.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawScene() {
+    const w = canvas.width;
+    const h = canvas.height;
+    const horizon = h * 0.25;
+    const night = isServiceTime && tideName === '干潮';
+    const sunset = isServiceTime && !night;
+
+    const sky = ctx.createLinearGradient(0, 0, 0, horizon);
+    if (night) {
+      sky.addColorStop(0, '#071433');
+      sky.addColorStop(1, '#2a2158');
+    } else if (sunset) {
+      sky.addColorStop(0, '#ff7a59');
+      sky.addColorStop(0.55, '#ffc48a');
+      sky.addColorStop(1, '#ffe7a3');
+    } else {
+      sky.addColorStop(0, '#79c8ff');
+      sky.addColorStop(1, '#e8f7ff');
+    }
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, w, horizon);
+
+    if (night) {
+      ctx.fillStyle = '#fff8d0';
+      for (let i = 0; i < 22; i++) {
+        const sx = ((i * 97) % 100) / 100 * w;
+        const sy = ((i * 53) % 80) / 100 * horizon;
+        const tw = 0.4 + Math.abs(Math.sin(frameCount * 0.08 + i)) * 0.6;
+        ctx.globalAlpha = tw;
+        ctx.beginPath();
+        ctx.arc(sx, sy, i % 4 === 0 ? 2.2 : 1.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    } else {
+      drawCloud((frameCount * 0.25) % (w + 160) - 80, horizon * 0.28, 1);
+      drawCloud((frameCount * 0.18 + w * 0.45) % (w + 180) - 80, horizon * 0.48, 0.8);
+      drawCloud((frameCount * 0.15 + w * 0.2) % (w + 200) - 90, horizon * 0.66, 0.7);
+    }
+
+    const sea = ctx.createLinearGradient(0, horizon, 0, h);
+    if (night) {
+      sea.addColorStop(0, '#14325f');
+      sea.addColorStop(1, '#07162e');
+    } else if (sunset) {
+      sea.addColorStop(0, '#1f6f93');
+      sea.addColorStop(1, '#0c3d62');
+    } else {
+      sea.addColorStop(0, '#1b93d6');
+      sea.addColorStop(1, '#04507f');
+    }
+    ctx.fillStyle = sea;
+    ctx.fillRect(0, horizon, w, h - horizon);
+
+    drawIsland(-1, horizon);
+    drawIsland(1, horizon);
+    drawBridge(horizon);
+
+    for (let i = 0; i < 16; i++) {
+      const x = (i * 89 + frameCount * 1.1) % w;
+      const y = horizon + 24 + ((i * 57) % Math.max(40, h * 0.22));
+      const a = 0.25 + Math.abs(Math.sin(frameCount * 0.12 + i)) * 0.55;
+      ctx.fillStyle = `rgba(255, 255, 255, ${a})`;
+      ctx.fillRect(x, y, 10, 2);
+    }
+
+    seaBubbles.forEach((b) => {
+      b.y -= b.v;
+      if (b.y < 0.26) b.y = 0.92;
+      ctx.beginPath();
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+      ctx.lineWidth = 1.2;
+      ctx.arc(b.x * w, b.y * h, b.r, 0, Math.PI * 2);
+      ctx.stroke();
+    });
+  }
+
+  function drawCuteEyes(surprised) {
+    if (surprised) {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(-7, -2, 5.6, 0, Math.PI * 2);
+      ctx.arc(7, -2, 5.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#1b2a4a';
+      ctx.beginPath();
+      ctx.arc(-6, -2, 2.1, 0, Math.PI * 2);
+      ctx.arc(8, -2, 2.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#1b2a4a';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(0, 7, 3.2, 0.15, Math.PI - 0.15);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = '#1b2a4a';
+      ctx.beginPath();
+      ctx.arc(-6, -1, 2.2, 0, Math.PI * 2);
+      ctx.arc(7, -1, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(-5.3, -1.8, 0.8, 0, Math.PI * 2);
+      ctx.arc(7.7, -1.8, 0.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#1b2a4a';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(0, 4, 4, 0.15 * Math.PI, 0.85 * Math.PI);
+      ctx.stroke();
+    }
+  }
+
+  function drawBlueFishBody() {
+    ctx.fillStyle = '#1288c9';
+    ctx.beginPath();
+    ctx.moveTo(-20, 0);
+    ctx.lineTo(-30, -8);
+    ctx.lineTo(-30, 8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#3ec6ff';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 20, 12, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#e8fbff';
+    ctx.beginPath();
+    ctx.ellipse(2, 4, 10, 5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#7ad7ff';
+    ctx.beginPath();
+    ctx.moveTo(-2, -10);
+    ctx.lineTo(6, -18);
+    ctx.lineTo(8, -8);
+    ctx.fill();
+  }
+
+  function drawTaiBody() {
+    ctx.fillStyle = '#d23a48';
+    ctx.beginPath();
+    ctx.moveTo(-18, 1);
+    ctx.lineTo(-30, -9);
+    ctx.lineTo(-30, 10);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#ff5d6c';
+    ctx.beginPath();
+    ctx.ellipse(2, 0, 20, 13, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffe0c8';
+    ctx.beginPath();
+    ctx.ellipse(4, 5, 10, 5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ff8b96';
+    ctx.beginPath();
+    ctx.ellipse(-6, -8, 8, 5, -0.4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawFuguBody(puff) {
+    ctx.save();
+    ctx.scale(puff, puff);
+    ctx.fillStyle = '#f6e27a';
+    ctx.beginPath();
+    ctx.arc(0, 0, 16, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#e0b94a';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = '#8a5a2b';
+    [[-6, -4], [5, -2], [0, 5], [7, 6], [-4, 6]].forEach(([sx, sy]) => {
+      ctx.beginPath();
+      ctx.arc(sx, sy, 1.7, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    ctx.fillStyle = '#f3c96a';
+    ctx.beginPath();
+    ctx.moveTo(-14, 2);
+    ctx.lineTo(-22, -4);
+    ctx.lineTo(-22, 8);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawFish(n) {
+    const bob = Math.sin(frameCount * 0.18 + n.x * 0.04) * 2;
+    const facing = n.surprised ? flowDirection : (Math.sign(n.speed) || 1);
+    ctx.save();
+    ctx.translate(n.x, n.y + bob);
+    if (n.surprised) ctx.rotate(n.spin);
+    ctx.scale(facing, 1);
+    if (n.kind === 'blue') drawBlueFishBody();
+    else if (n.kind === 'fugu') drawFuguBody(n.puff || 1);
+    else drawTaiBody();
+    drawCuteEyes(!!n.surprised);
+    ctx.fillStyle = 'rgba(255, 170, 180, 0.85)';
+    ctx.beginPath();
+    ctx.arc(-8, 5, 2, 0, Math.PI * 2);
+    ctx.arc(8, 5, 2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    if (n.surprised) {
+      ctx.font = 'bold 22px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = 'rgba(3, 36, 64, 0.6)';
+      ctx.strokeText('！？', n.x, n.y - 30);
+      ctx.fillStyle = '#fff4a8';
+      ctx.fillText('！？', n.x, n.y - 30);
+    }
+  }
+
+  function drawBubbleShot(b) {
+    const g = ctx.createRadialGradient(b.x - 4, b.y - 4, 2, b.x, b.y, b.radius);
+    g.addColorStop(0, 'rgba(255,255,255,0.95)');
+    g.addColorStop(0.45, 'rgba(186, 240, 255, 0.75)');
+    g.addColorStop(1, 'rgba(120, 210, 255, 0.15)');
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.radius, 0, Math.PI * 2);
+    ctx.fillStyle = g;
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    const tw = frameCount * 0.3;
+    ctx.fillStyle = '#fff8c8';
+    for (let i = 0; i < 3; i++) {
+      const a = tw + i * 2.1;
+      ctx.beginPath();
+      ctx.arc(b.x + Math.cos(a) * 12, b.y + Math.sin(a) * 12, 1.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawStar(size) {
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const a = -Math.PI / 2 + i * Math.PI / 5;
+      const r = i % 2 === 0 ? size : size * 0.42;
+      const x = Math.cos(a) * r;
+      const y = Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function burstSplash(x, y, power) {
+    const count = 12 + Math.floor(power * 6);
+    for (let i = 0; i < count; i++) {
+      const a = -Math.PI / 2 + (Math.random() - 0.5) * Math.PI * 1.6;
+      const sp = 1.2 + Math.random() * 2.8 * power;
+      splashes.push({
+        x, y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp,
+        life: 1,
+        star: i % 2 === 0,
+        size: 3 + Math.random() * 4
+      });
+    }
+  }
+
+  function drawSplashes() {
+    for (let i = splashes.length - 1; i >= 0; i--) {
+      const p = splashes[i];
+      p.x += p.vx;
+      p.y += p.vy;
+      p.vy += 0.08;
+      p.life -= 0.018;
+      if (p.life <= 0) {
+        splashes.splice(i, 1);
+        continue;
+      }
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, p.life);
+      ctx.translate(p.x, p.y);
+      ctx.fillStyle = p.star ? '#fff6a8' : '#f7fbff';
+      if (p.star) drawStar(p.size);
+      else {
+        ctx.beginPath();
+        ctx.arc(0, 0, p.size * 0.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  // 波の描画（上：速い潮、下：遅い潮）
+  function drawWaves() {
+    // 速い潮（上のライン）
+    ctx.beginPath();
+    ctx.strokeStyle = 'rgba(144, 224, 239, 0.7)';
+    ctx.lineWidth = 5;
+    for (let x = 0; x <= canvas.width; x += 20) {
+      const y = fastWaveY() + Math.sin((x - frameCount * 5 * flowDirection) * 0.03) * 8;
+      if (x === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // 遅い潮（下のライン）
+    ctx.beginPath();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
+    ctx.lineWidth = 4;
+    for (let x = 0; x <= canvas.width; x += 20) {
+      const y = slowWaveY() + Math.sin((x - frameCount * 1.5 * flowDirection) * 0.02) * 6;
+      if (x === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // ラベル表示（学び要素）
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+    ctx.font = 'bold 14px sans-serif';
+    ctx.textAlign = 'left';
+    paintText('▶ 速い潮（海峡の中央）', 15, fastWaveY() - 18);
+    paintText('▶ 遅い潮（岸の近く）', 15, slowWaveY() + 28);
+
+    // ターゲット（2つの潮がぶつかる渦潮ポイント）
+    const centerY = (fastWaveY() + slowWaveY()) / 2;
+    ctx.beginPath();
+    ctx.arc(targetX(), centerY, 45, 0, Math.PI * 2);
+    ctx.strokeStyle = isServiceTime ? '#ff006e' : '#ffbe0b';
+    ctx.lineWidth = 6;
+    ctx.stroke();
+  }
+
+  // 渦潮の描画（大・中・小のサイズ対応）
+  function drawWhirlpool(wp) {
+    ctx.save();
+    ctx.translate(wp.x, wp.y);
+    ctx.rotate(wp.angle * flowDirection); // 北流と南流で回転方向も逆になる
+    
+    ctx.beginPath();
+    ctx.strokeStyle = `rgba(224, 251, 252, ${wp.alpha})`;
+    ctx.lineWidth = wp.lineWidth;
+    for (let i = 0; i < wp.loops; i++) {
+      const r = i * 2.5 * wp.scale;
+      const theta = i * 0.4;
+      const x = r * Math.cos(theta);
+      const y = r * Math.sin(theta);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // うずまるの描画（Canvas だけ。タップでピョンと跳ねる）
+  function drawUzumaru() {
+    const x = targetX();
+    const y = playerY() + uzumaruHop;
+    const squash = uzumaruVel < -0.4 ? 1.08 : (uzumaruHop < 0 ? 0.94 : 1);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(1 / squash, squash);
+    ctx.fillStyle = 'rgba(0, 40, 70, 0.25)';
+    ctx.beginPath();
+    ctx.ellipse(0, 48, 26, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(0, 0, 42, 0, Math.PI * 2);
+    ctx.fillStyle = '#7ad7f0';
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    for (let i = 0; i < 16; i++) {
+      const r = 6 + i * 1.7;
+      const a = i * 0.55 + frameCount * 0.05;
+      const px = r * Math.cos(a);
+      const py = r * Math.sin(a);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+    ctx.fillStyle = '#1b3a5a';
+    ctx.beginPath();
+    ctx.arc(-12, -6, 4, 0, Math.PI * 2);
+    ctx.arc(12, -6, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(-10.5, -7.2, 1.4, 0, Math.PI * 2);
+    ctx.arc(13.5, -7.2, 1.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#1b3a5a';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(0, 6, 8, 0.15 * Math.PI, 0.85 * Math.PI);
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(255, 150, 170, 0.9)';
+    ctx.beginPath();
+    ctx.arc(-20, 8, 5, 0, Math.PI * 2);
+    ctx.arc(20, 8, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#023e8a';
+    ctx.font = 'bold 14px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('うずまる', 0, 62);
+    ctx.restore();
+  }
+
+  // 上部の情報パネル（スコア・北流/南流・満潮/干潮ゲージ）
+  function drawUI() {
+    // スコア
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 24px sans-serif';
+    ctx.textAlign = 'left';
+    paintText(`スコア: ${score}`, 20, 40);
+
+    // 現在の潮流（北流 / 南流）表示
+    const flowText = flowDirection === 1 ? '北流（太平洋 → 瀬戸内海）➡' : '⬅ 南流（瀬戸内海 → 太平洋）';
+    ctx.font = 'bold 18px sans-serif';
+    ctx.textAlign = 'center';
+    const flowW = ctx.measureText(flowText).width;
+    ctx.fillStyle = 'rgba(4, 40, 72, 0.38)';
+    ctx.fillRect(canvas.width / 2 - flowW / 2 - 12, 84, flowW + 24, 28);
+    ctx.fillStyle = flowDirection === 1 ? '#dff6ff' : '#ffe08a';
+    paintText(flowText, canvas.width / 2, 104);
+
+    // 現在の潮の大きさ（小潮・中潮・大潮）
+    const level = TIDE_LEVELS[tideRank];
+    ctx.fillStyle = level.color;
+    ctx.font = 'bold 16px sans-serif';
+    ctx.textAlign = 'left';
+    paintText(`${level.name}（${level.pace}）`, 20, 66);
+
+    // サービスタイムゲージ（満潮・干潮）
+    const barW = 200;
+    const barH = 16;
+    const barX = canvas.width - barW - 20;
+    const barY = 25;
+
+    ctx.fillStyle = 'rgba(0,0,0,0.4)';
+    ctx.fillRect(barX, barY, barW, barH);
+    ctx.fillStyle = isServiceTime ? '#ff006e' : '#06d6a0';
+    ctx.fillRect(barX, barY, barW * (tideGauge / 100), barH);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(barX, barY, barW, barH);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 13px sans-serif';
+    ctx.textAlign = 'right';
+    const gaugeLabel = isServiceTime ? `★ ${tideName}サービスタイム中！ ★` : `次の${tideName}まで`;
+    paintText(gaugeLabel, canvas.width - 20, 58);
+  }
+
+  // メインループ
+  function update() {
+    frameCount++;
+    drawScene();
+
+    uzumaruVel += 0.55;
+    uzumaruHop += uzumaruVel;
+    if (uzumaruHop >= 0) {
+      uzumaruHop = 0;
+      uzumaruVel = 0;
+    }
+
+    // 現在の潮に合わせた小節。サービスタイム中は出現間隔だけ少し短くする
+    const level = TIDE_LEVELS[tideRank];
+    const bar = isServiceTime ? level.serviceBar : level.bar;
+    const beat = bar / 4;
+    if (musicClock >= bar) musicClock = 0;
+    if (musicClock % beat === 0) {
+      const beatIndex = Math.floor(musicClock / beat) % 4;
+      let accent = beatIndex === 0;
+      if (beatIndex === 0) {
+        spawnNotePair(level);
+        pairCount++;
+        // ときどき、半小節後にもう1組（通常より短いトン・トン）
+        if (pairCount % (isServiceTime ? 3 : 4) === 0) armedDouble = true;
+      } else if (beatIndex === 2 && armedDouble) {
+        spawnNotePair(level);
+        armedDouble = false;
+        accent = true;
+      }
+      playRhythm(accent);
+    }
+    musicClock++;
+
+    // 北流・南流の自動切り替え
+    flowTimer++;
+    if (flowTimer >= FLOW_CHANGE_INTERVAL) {
+      flowTimer = 0;
+      flowDirection *= -1;
+      sweepFishAway();
+      const msg = flowDirection === 1 ? '潮が変わった！北流スタート！' : '潮が変わった！南流スタート！';
+      addPopup(msg, canvas.width / 2, canvas.height * 0.25, '#ffd166', 26);
+      playHorn();
+    }
+
+    // サービスタイムの時間管理
+    if (isServiceTime) {
+      serviceTimer--;
+      tideGauge = (serviceTimer / 480) * 100; // 約8秒間続く
+      if (serviceTimer <= 0) {
+        isServiceTime = false;
+        tideGauge = 0;
+        tideName = tideName === '満潮' ? '干潮' : '満潮'; // 満潮と干潮を交互に
+      }
+    }
+
+    drawWaves();
+
+    // ノーツ生成は musicClock 側（小節の1拍目、2連のときは半小節後）
+
+    // 3. ノーツの移動と描画
+    for (let i = notes.length - 1; i >= 0; i--) {
+      let n = notes[i];
+      if (n.surprised) {
+        n.spin += n.shock > 0 ? 0.2 : 0.42;
+        if (n.kind === 'fugu') n.puff = Math.min(1.95, (n.puff || 1) + 0.035);
+        if (n.shock > 0) {
+          n.shock--;
+          n.x += Math.sign(n.speed || flowDirection) * 0.8;
+        } else {
+          n.x += n.speed;
+        }
+      } else {
+        n.x += n.speed;
+      }
+      drawFish(n);
+
+      // 画面外またはヒット済みで削除
+      if (n.hit || (flowDirection === 1 && n.x > canvas.width + 100) || (flowDirection === -1 && n.x < -100)) {
+        notes.splice(i, 1);
+      }
+    }
+
+    drawUzumaru();
+
+    // 4. 玉の移動と3段階判定
+    const centerY = (fastWaveY() + slowWaveY()) / 2;
+    for (let i = bullets.length - 1; i >= 0; i--) {
+      let b = bullets[i];
+      b.y -= b.speed;
+
+      drawBubbleShot(b);
+
+      // 玉がターゲットの高さ付近に到達したときに判定
+      if (Math.abs(b.y - centerY) < 25) {
+        let hitNotes = notes.filter(n => !n.hit && !n.surprised && Math.abs(n.x - targetX()) < 75);
+
+        if (hitNotes.length > 0) {
+          let minDiff = Math.min(...hitNotes.map(n => Math.abs(n.x - targetX())));
+          hitNotes.forEach(n => n.hit = true);
+          b.y = -100;
+
+          // 3段階判定（大渦・中渦・小渦）
+          let rank = '';
+          let pts = 0;
+          let wpScale = 1.0;
+          let wpLoops = 35;
+          let color = '#ffffff';
+
+          if (minDiff < 22 || isServiceTime) {
+            rank = '大渦！！';
+            pts = isServiceTime ? 600 : 300;
+            wpScale = 1.6;
+            wpLoops = 50;
+            color = '#ffbe0b';
+          } else if (minDiff < 48) {
+            rank = '中渦！';
+            pts = 150;
+            wpScale = 1.1;
+            wpLoops = 38;
+            color = '#90e0ef';
+          } else {
+            rank = '小渦';
+            pts = 50;
+            wpScale = 0.7;
+            wpLoops = 25;
+            color = '#ffffff';
+          }
+
+          score += pts;
+          addPopup(`${rank} +${pts}`, targetX(), centerY - 50, color, 30);
+          playWhirlSound(rank);
+          refreshTideRank();
+
+          // 渦潮を生成
+          whirlpools.push({
+            x: targetX(),
+            y: centerY,
+            angle: 0,
+            scale: 0.2,
+            maxScale: wpScale,
+            loops: wpLoops,
+            lineWidth: wpScale * 5,
+            alpha: 1.0
+          });
+          burstSplash(targetX(), centerY, wpScale);
+
+          // サービスタイムゲージ増加
+          if (!isServiceTime) {
+            tideGauge = Math.min(100, tideGauge + 20);
+            if (tideGauge >= 100) {
+              isServiceTime = true;
+              serviceTimer = 480;
+              addPopup(`★ ${tideName}サービスタイム！大渦チャンス！ ★`, canvas.width / 2, canvas.height * 0.25, '#ff006e', 26);
+              playFanfare();
+            }
+          }
+        }
+      }
+
+      if (b.y < -30) {
+        bullets.splice(i, 1);
+      }
+    }
+
+    // 5. 渦潮アニメーション
+    for (let i = whirlpools.length - 1; i >= 0; i--) {
+      let wp = whirlpools[i];
+      wp.angle += 0.18;
+      if (wp.scale < wp.maxScale) wp.scale += 0.08;
+      wp.alpha -= 0.015;
+      drawWhirlpool(wp);
+      if (wp.alpha <= 0) {
+        whirlpools.splice(i, 1);
+      }
+    }
+
+    drawSplashes();
+
+    // 6. 文字ポップアップ演出
+    for (let i = popups.length - 1; i >= 0; i--) {
+      let p = popups[i];
+      p.y += p.vy;
+      p.alpha -= 0.015;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, p.alpha);
+      ctx.fillStyle = p.color;
+      ctx.font = `bold ${p.size}px sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.fillText(p.text, p.x, p.y);
+      ctx.restore();
+      if (p.alpha <= 0) {
+        popups.splice(i, 1);
+      }
+    }
+
+    drawUI();
+    requestAnimationFrame(update);
+  }
+
+  update();
+</script>
+</body>
+</html>
